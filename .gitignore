@@ -1,0 +1,12 @@
+# Downloads and outputs. data/README.md says how to rebuild them.
+data/raw/
+data/*.parquet
+data/*.csv
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.DS_Store
+.env
