@@ -30,11 +30,14 @@ python -m pytest
 
 ## Home inventory (step 2)
 
-One row per manufactured home, with its location, year built, Hazus class, install era, and replacement value. It joins the USACE National Structure Inventory (every home, including those in mobile home parks) with the Florida DOR parcel roll (actual year built for mobile home parcels). See `src/cadence_mh/inventory.py` for how they're joined and [data/README.md](data/README.md) for the files.
+One row per manufactured home, with its location, year built, Hazus class, install era, and replacement value. It joins the USACE National Structure Inventory (homes on their own parcels) with the Florida DOR parcel roll (actual year built for mobile home parcels), and adds homes in licensed mobile home parks from the Florida Department of Health's park list, which NSI mostly misses.
+
+Against the ACS 2019-2023 count of mobile homes, the inventory has 95% of Bay's, 94% of Calhoun's, and 71% of Jackson's. Bay and Calhoun are within the ACS margin of error. Jackson's remaining homes are most likely on farm or other parcels, which only the county property appraiser's building records would show. See `src/cadence_mh/inventory.py` for how they're joined and [data/README.md](data/README.md) for the files.
 
 ```shell
 python -m cadence_mh.inventory download
 # put the NAL files for Bay (13), Calhoun (17), and Jackson (42) in data/raw/nal/
+# put the park list and its geocoder results in data/raw/parks/
 python -m cadence_mh.inventory build
 ```
 

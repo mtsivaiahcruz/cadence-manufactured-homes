@@ -77,7 +77,7 @@ def test_read_nsi_homes_keeps_res2_in_study_counties(tmp_path):
         ],
     )
     homes = mh.read_nsi_homes([path])
-    assert list(homes["fd_id"]) == [1]
+    assert list(homes["fd_id"]) == ["1"]
     assert homes.loc[0, "block_group"] == BAY_BG
     assert homes.loc[0, "county_fips"] == "12005"
 
@@ -157,7 +157,8 @@ def test_build_writes_inventory_and_summary(tmp_path):
 
     out = tmp_path / "out" / "inventory.parquet"
     summary = tmp_path / "out" / "summary.csv"
-    inventory = mh.build(nsi_dir, nal_dir, out, summary, replacement_value=100_000)
+    inventory = mh.build(nsi_dir, nal_dir, parks_dir=tmp_path / "no_parks", out_file=out,
+                         summary_file=summary, replacement_value=100_000)
 
     assert out.exists() and out.with_suffix(".csv").exists() and summary.exists()
     assert list(inventory.columns) == list(mh.INVENTORY_COLUMNS)
@@ -175,4 +176,5 @@ def test_build_writes_inventory_and_summary(tmp_path):
 
 def test_build_needs_nsi_files(tmp_path):
     with pytest.raises(FileNotFoundError):
-        mh.build(tmp_path / "nsi", tmp_path / "nal", tmp_path / "x.parquet", tmp_path / "s.csv")
+        mh.build(tmp_path / "nsi", tmp_path / "nal", parks_dir=tmp_path / "parks",
+                 out_file=tmp_path / "x.parquet", summary_file=tmp_path / "s.csv")

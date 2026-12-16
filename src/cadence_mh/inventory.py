@@ -13,6 +13,10 @@ Two sources go in:
   002 (mobile homes) have the actual year built. The roll has no coordinates,
   only the census block group.
 
+- Florida Department of Health list of licensed mobile home parks. NSI misses most homes
+  on rented lots in parks, so parks.py adds each park's mobile home spaces, less the NSI
+  homes already on its grounds, as homes at the park's geocoded location.
+
 So year built comes in by block group. In each block group, the homes are put in
 fd_id order and given the parcel years built at evenly spaced quantiles, so the
 mix of years in the inventory matches the parcels there. A block group with no
@@ -43,7 +47,8 @@ That downloads the NSI structures for the three counties into
 data/raw/nsi/. The parcel rolls are a manual download: get
 the NAL files for Bay (13), Calhoun (17), and Jackson (42) from the Florida DOR
 data portal and put the .zip or .csv files in data/raw/nal/.
-Then:
+For the park homes, put the Department of Health park list and the Census geocoder's
+results for it in data/raw/parks/ (see parks.py). Then:
 
     python -m cadence_mh.inventory build
 
@@ -66,6 +71,8 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from cadence_mh import parks as park_data
+
 
 @dataclass(frozen=True)
 class County:
@@ -81,6 +88,10 @@ STUDY_COUNTIES: Dict[str, County] = {
     "12063": County("Jackson", 42, "II"),
 }
 DOR_TO_FIPS = {county.dor_number: fips for fips, county in STUDY_COUNTIES.items()}
+
+# ACS 2019-2023 5-year estimates, table DP04, "Mobile home" units (estimate, margin of error).
+# The build compares its home counts with these.
+ACS_MOBILE_HOMES: Dict[str, tuple] = {"12005": (12_082, 870), "12013": (1_883, 269), "12063": (5_426, 515)}
 
 MOBILE_HOME_USE_CODE = "002"
 MANUFACTURED_OCCUPANCY = "RES2"
@@ -125,6 +136,8 @@ NAL_COLUMNS = (
 )
 INVENTORY_COLUMNS = (
     "home_id",
+    "home_source",
+    "location_quality",
     "county_fips",
     "county",
     "latitude",
@@ -188,6 +201,8 @@ def read_nsi_homes(paths: Sequence[Path]) -> pd.DataFrame:
     homes["county_fips"] = homes["cbfips"].str[:5]
     homes["block_group"] = homes["cbfips"].str[:12]
     homes = homes[homes["county_fips"].isin(STUDY_COUNTIES)]
+    homes["fd_id"] = homes["fd_id"].astype(str)
+    homes["location_quality"] = "nsi_point"
     homes = homes.drop_duplicates("fd_id")
     return homes.sort_values(["county_fips", "fd_id"]).reset_index(drop=True)
 
@@ -316,9 +331,12 @@ def build_inventory(
     """Join NSI homes and parcel years built into the inventory table."""
     homes = assign_year_built(homes, parcels)
     zone = homes["county_fips"].map(lambda fips: STUDY_COUNTIES[fips].wind_zone)
+    from_park = homes["source"].eq("fdoh_park").to_numpy()
     inventory = pd.DataFrame(
         {
-            "home_id": "nsi_" + homes["fd_id"].astype(str),
+            "home_id": np.where(from_park, homes["fd_id"], "nsi_" + homes["fd_id"].astype(str)),
+            "home_source": np.where(from_park, "fdoh_park", "nsi"),
+            "location_quality": homes["location_quality"],
             "county_fips": homes["county_fips"],
             "county": homes["county_fips"].map(lambda fips: STUDY_COUNTIES[fips].name),
             "latitude": pd.to_numeric(homes["y"], errors="coerce"),
@@ -333,7 +351,7 @@ def build_inventory(
             "replacement_value": float(replacement_value),
             "nsi_value": pd.to_numeric(homes["val_struct"], errors="coerce"),
             "nsi_year_built": pd.to_numeric(homes["med_yr_blt"], errors="coerce").astype("Int64"),
-            "nsi_source": homes["source"],
+            "nsi_source": homes["source"].where(~from_park),
         }
     )
     return inventory[list(INVENTORY_COLUMNS)]
@@ -358,6 +376,7 @@ def _files(directory: Path, patterns: Sequence[str]) -> List[Path]:
 def build(
     nsi_dir: Path = NSI_DIR,
     nal_dir: Path = NAL_DIR,
+    parks_dir: Path = park_data.PARKS_DIR,
     out_file: Path = INVENTORY_FILE,
     summary_file: Path = SUMMARY_FILE,
     replacement_value: float = MHS_SOUTH_AVERAGE_PRICE,
@@ -373,6 +392,16 @@ def build(
         homes = read_nsi_homes(nsi_paths)
     with step("Read NAL mobile home parcels"):
         parcels = read_nal_parcels(nal_paths)
+    park_inputs = park_data.find_inputs(parks_dir)
+    if park_inputs is None:
+        print(f"No park list and geocoder results in {parks_dir}, so park homes NSI misses aren't added.")
+    else:
+        with step("Add park homes NSI misses"):
+            located = park_data.locate_parks(park_data.read_park_list(park_inputs[0]),
+                                             park_data.read_geocodes(park_inputs[1]))
+            extra = park_data.park_homes(located, homes)
+            homes = pd.concat([homes, extra], ignore_index=True)
+        _print_parks(located, extra)
     with step("Build inventory"):
         inventory = build_inventory(homes, parcels, replacement_value)
         summary = summarize(inventory)
@@ -386,13 +415,30 @@ def build(
     return inventory
 
 
+def _print_parks(located: pd.DataFrame, extra: pd.DataFrame) -> None:
+    placed = located["location_quality"].value_counts()
+    print(f"\nParks: {len(located):,} with {int(located['spaces'].sum()):,} mobile home spaces. "
+          + ", ".join(f"{count} placed by {quality.replace('_', ' ')}" for quality, count in placed.items()))
+    unplaced = int(located.loc[located["location_quality"] == "unplaced", "spaces"].sum())
+    on_site = int(located["spaces"].sum()) - unplaced - len(extra)
+    print(f"  Added {len(extra):,} park homes NSI doesn't have. {on_site:,} spaces already had an "
+          f"NSI home on the park's grounds" + (f", and {unplaced:,} couldn't be placed." if unplaced else "."))
+
+
 def _print_report(inventory: pd.DataFrame, parcels: pd.DataFrame) -> None:
-    print("\nHomes by county (NSI) and mobile home parcels with a year built (NAL):")
-    homes = inventory.groupby("county").size()
+    print("\nHomes by county, against the ACS 2019-2023 count of mobile homes:")
     parcel_counts = parcels.groupby("county_fips").size()
+    total_acs = 0
     for fips, county in STUDY_COUNTIES.items():
-        print(f"  {county.name}: {homes.get(county.name, 0):,} homes, {parcel_counts.get(fips, 0):,} parcels")
-    print(f"  Total: {len(inventory):,} homes")
+        rows = inventory[inventory["county_fips"] == fips]
+        nsi = int((rows["home_source"] == "nsi").sum())
+        park = int((rows["home_source"] == "fdoh_park").sum())
+        acs, margin = ACS_MOBILE_HOMES[fips]
+        total_acs += acs
+        print(f"  {county.name}: {len(rows):,} homes ({nsi:,} NSI, {park:,} park), "
+              f"ACS {acs:,} +/- {margin:,}, {len(rows) / acs:.0%} of ACS; "
+              f"{parcel_counts.get(fips, 0):,} parcels with a year built")
+    print(f"  Total: {len(inventory):,} homes, {len(inventory) / total_acs:.0%} of ACS {total_acs:,}")
     print("\nWhere year built came from:")
     for source, count in inventory["year_built_source"].value_counts().items():
         print(f"  {source}: {count:,} ({count / len(inventory):.0%})")
@@ -409,6 +455,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     build_parser = commands.add_parser("build", help="Build the inventory from the NSI and NAL files")
     build_parser.add_argument("--nsi-dir", type=Path, default=NSI_DIR)
     build_parser.add_argument("--nal-dir", type=Path, default=NAL_DIR)
+    build_parser.add_argument("--parks-dir", type=Path, default=park_data.PARKS_DIR)
     build_parser.add_argument("--out", type=Path, default=INVENTORY_FILE)
     build_parser.add_argument("--summary", type=Path, default=SUMMARY_FILE)
     build_parser.add_argument("--replacement-value", type=float, default=MHS_SOUTH_AVERAGE_PRICE)
@@ -418,7 +465,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         download_nsi(nsi_dir=args.nsi_dir)
         print(f"Now put the NAL files for Bay (13), Calhoun (17), and Jackson (42) in {NAL_DIR}")
     else:
-        build(args.nsi_dir, args.nal_dir, args.out, args.summary, args.replacement_value)
+        build(args.nsi_dir, args.nal_dir, args.parks_dir, args.out, args.summary,
+              args.replacement_value)
 
 
 if __name__ == "__main__":
