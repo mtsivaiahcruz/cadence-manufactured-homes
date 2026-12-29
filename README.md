@@ -9,7 +9,7 @@ The decision-makers are homeowners first, then a county mitigation program. Hurr
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Decision-maker and actions | Done |
-| 2 | Home inventory | Built, needs a run on the real data |
+| 2 | Home inventory | Done (Jackson records request pending) |
 | 3 | Wind hazard at each home | Not started |
 | 4 | Wind fragility | Not started |
 | 5 | Stocks and flows | Not started |
@@ -32,16 +32,18 @@ python -m pytest
 
 One row per manufactured home, with its location, year built, Hazus class, install era, and replacement value. It joins the USACE National Structure Inventory (homes on their own parcels) with the Florida DOR parcel roll (actual year built for mobile home parcels), and adds homes in licensed mobile home parks from the Florida Department of Health's park list, which NSI mostly misses.
 
-Against the ACS 2019-2023 count of mobile homes, the inventory has 95% of Bay's, 94% of Calhoun's, and 71% of Jackson's. Bay and Calhoun are within the ACS margin of error. Jackson's remaining homes are most likely on farm or other parcels, which only the county property appraiser's building records would show. See `src/cadence_mh/inventory.py` for how they're joined and [data/README.md](data/README.md) for the files.
+Against the ACS 2019-2023 count of mobile homes, the inventory has 95% of Bay's, 94% of Calhoun's, and 71% of Jackson's (17,037 homes in all). Bay and Calhoun are within the ACS margin of error. Jackson is short, and FEMA's Hurricane Michael registrations confirm it: Jackson had 3,860 registrations by households in mobile homes, more than the 3,829 homes found, while Bay and Calhoun registered at 84% of their homes. So Jackson's homes are weighted to a low count of 4,615 (its registrations over that 84%) and a high count of 5,426 (the ACS), weights of 1.21 and 1.42. A public records request to the Jackson County Property Appraiser could narrow the range.
+
+See `src/cadence_mh/inventory.py` for how they're joined and weighted, and [data/README.md](data/README.md) for the files.
 
 ```shell
-python -m cadence_mh.inventory download
+python -m cadence_mh.inventory download   # NSI structures and FEMA registrations
 # put the NAL files for Bay (13), Calhoun (17), and Jackson (42) in data/raw/nal/
 # put the park list and its geocoder results in data/raw/parks/
 python -m cadence_mh.inventory build
 ```
 
-The build prints the homes in each county, where each year built came from, and the share of homes in each Hazus class.
+The build prints the homes in each county, where each year built came from, the share of homes in each Hazus class, and the weights for any county short of the ACS.
 
 ## Layout
 

@@ -158,9 +158,10 @@ def test_build_writes_inventory_and_summary(tmp_path):
     out = tmp_path / "out" / "inventory.parquet"
     summary = tmp_path / "out" / "summary.csv"
     inventory = mh.build(nsi_dir, nal_dir, parks_dir=tmp_path / "no_parks", out_file=out,
-                         summary_file=summary, replacement_value=100_000)
+                         summary_file=summary, replacement_value=100_000, fema_dir=tmp_path / "no_fema")
 
     assert out.exists() and out.with_suffix(".csv").exists() and summary.exists()
+    assert (summary.parent / "county_home_weights.csv").exists()
     assert list(inventory.columns) == list(mh.INVENTORY_COLUMNS)
     bay = inventory[inventory["county"] == "Bay"].reset_index(drop=True)
     assert list(bay["hazus_class"]) == ["MHPHUD", "MH94HUDII"]
@@ -178,3 +179,46 @@ def test_build_needs_nsi_files(tmp_path):
     with pytest.raises(FileNotFoundError):
         mh.build(tmp_path / "nsi", tmp_path / "nal", parks_dir=tmp_path / "parks",
                  out_file=tmp_path / "x.parquet", summary_file=tmp_path / "s.csv")
+
+
+def test_county_weights_scale_only_short_counties():
+    acs = {"12005": (1_000, 100), "12013": (200, 50), "12063": (500, 50)}
+    # Bay and Calhoun match the ACS, and 80% of their homes registered with FEMA.
+    # Jackson found 300 homes and had 320 registrations, so its low count is 320 / 0.8 = 400.
+    weights = mh.county_weights({"12005": 1_000, "12013": 200, "12063": 300},
+                                {"12005": 800, "12013": 160, "12063": 320}, acs).set_index("county_fips")
+    assert list(weights["short"]) == [False, False, True]
+    assert weights.loc["12005", "weight_low"] == 1 and weights.loc["12005", "weight_high"] == 1
+    jackson = weights.loc["12063"]
+    assert jackson["registration_share"] == pytest.approx(0.8)
+    assert jackson["homes_low"] == 400 and jackson["homes_high"] == 500
+    assert jackson["weight_low"] == pytest.approx(400 / 300)
+    assert jackson["weight_high"] == pytest.approx(500 / 300)
+    assert jackson["low_from"] == "fema_registrations" and jackson["high_from"] == "acs"
+
+
+def test_county_weights_keep_low_between_found_and_acs():
+    acs = {"12005": (1_000, 100), "12013": (200, 50), "12063": (500, 50)}
+    homes = {"12005": 1_000, "12013": 200, "12063": 300}
+    # Few registrations: the low count can't go under the homes found.
+    few = mh.county_weights(homes, {"12005": 800, "12013": 160, "12063": 100}, acs).set_index("county_fips")
+    assert few.loc["12063", "homes_low"] == 300
+    # Many registrations: the low count can't go over the ACS.
+    many = mh.county_weights(homes, {"12005": 800, "12013": 160, "12063": 900}, acs).set_index("county_fips")
+    assert many.loc["12063", "homes_low"] == 500
+    # No FEMA files: the low count is the homes found.
+    none = mh.county_weights(homes, {}, acs).set_index("county_fips")
+    assert none.loc["12063", "low_from"] == "homes_found" and none.loc["12063", "weight_low"] == 1
+
+
+def test_build_weights_short_county_homes(tmp_path):
+    nsi_dir = tmp_path / "nsi"
+    _write_nsi(mh.nsi_file("12063", nsi_dir), [_feature(9, "120630001001001")])
+    out = tmp_path / "out" / "inventory.parquet"
+    inventory = mh.build(nsi_dir, tmp_path / "nal", parks_dir=tmp_path / "no_parks", out_file=out,
+                         summary_file=tmp_path / "out" / "summary.csv", fema_dir=tmp_path / "no_fema")
+    row = inventory.iloc[0]
+    assert row["weight_low"] == 1
+    assert row["weight_high"] == pytest.approx(mh.ACS_MOBILE_HOMES["12063"][0])
+    summary = pd.read_csv(tmp_path / "out" / "summary.csv")
+    assert summary["homes_high"].sum() == pytest.approx(mh.ACS_MOBILE_HOMES["12063"][0])

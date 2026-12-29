@@ -7,15 +7,15 @@ Two sources go in:
 
 - USACE National Structure Inventory (NSI). Every structure with occupancy type
   RES2 (manufactured home) is one home, with a point location and census block.
-  NSI also covers homes in mobile home parks, which have no parcel of their own.
+  NSI places homes from parcels, so it misses most homes on rented lots in parks.
   Its year built is only the median for all structures in the census block.
 - Florida Department of Revenue parcel roll (the NAL file). Parcels with use code
   002 (mobile homes) have the actual year built. The roll has no coordinates,
   only the census block group.
 
-- Florida Department of Health list of licensed mobile home parks. NSI misses most homes
-  on rented lots in parks, so parks.py adds each park's mobile home spaces, less the NSI
-  homes already on its grounds, as homes at the park's geocoded location.
+- Florida Department of Health list of licensed mobile home parks. parks.py adds each
+  park's mobile home spaces, less the NSI homes already on its grounds, as homes at the
+  park's geocoded location.
 
 So year built comes in by block group. In each block group, the homes are put in
 fd_id order and given the parcel years built at evenly spaced quantiles, so the
@@ -34,6 +34,15 @@ Install era uses year built, assuming a home is installed the year it's built.
 The eras follow Florida's 1999 installation rules and the 2008 federal
 installation standards. Moved homes break that assumption.
 
+A county whose home count falls below the ACS margin of error gets weights, so the
+model can carry a low and a high count. The high count is the ACS estimate. The low
+count comes from FEMA's Hurricane Michael registrations by households in mobile
+homes (fema.py): the counties that do match the ACS show what share of homes
+registered, and the short county's registrations divided by that share give its
+low count. Every home in a short county gets the same weight, which assumes the
+missing homes are like the ones found. The weights are in weight_low and
+weight_high (1 elsewhere), and county_home_weights.csv shows how each was set.
+
 Replacement value is the average sales price of a new manufactured home in the
 South, from the Census Manufactured Housing Survey. Single- vs. double-section
 isn't known, so it's the total average. NSI's own value is kept too, as
@@ -44,7 +53,7 @@ Get the data, from the repo folder:
     python -m cadence_mh.inventory download
 
 That downloads the NSI structures for the three counties into
-data/raw/nsi/. The parcel rolls are a manual download: get
+data/raw/nsi/ and FEMA's Michael registrations for mobile homes into data/raw/. The parcel rolls are a manual download: get
 the NAL files for Bay (13), Calhoun (17), and Jackson (42) from the Florida DOR
 data portal and put the .zip or .csv files in data/raw/nal/.
 For the park homes, put the Department of Health park list and the Census geocoder's
@@ -53,8 +62,8 @@ results for it in data/raw/parks/ (see parks.py). Then:
     python -m cadence_mh.inventory build
 
 It writes data/manufactured_home_inventory.parquet (and a
-.csv copy) and manufactured_home_summary.csv, with counts by county, class, and
-install era.
+.csv copy), manufactured_home_summary.csv, with counts by county, class, and
+install era, and county_home_weights.csv.
 """
 
 from __future__ import annotations
@@ -71,6 +80,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from cadence_mh import fema
 from cadence_mh import parks as park_data
 
 
@@ -112,6 +122,7 @@ NSI_DIR = DATA_DIR / "raw" / "nsi"
 NAL_DIR = DATA_DIR / "raw" / "nal"
 INVENTORY_FILE = DATA_DIR / "manufactured_home_inventory.parquet"
 SUMMARY_FILE = DATA_DIR / "manufactured_home_summary.csv"
+WEIGHTS_FILE = DATA_DIR / "county_home_weights.csv"
 
 NSI_COLUMNS = (
     "fd_id",
@@ -153,6 +164,8 @@ INVENTORY_COLUMNS = (
     "nsi_value",
     "nsi_year_built",
     "nsi_source",
+    "weight_low",
+    "weight_high",
 )
 
 
@@ -352,20 +365,73 @@ def build_inventory(
             "nsi_value": pd.to_numeric(homes["val_struct"], errors="coerce"),
             "nsi_year_built": pd.to_numeric(homes["med_yr_blt"], errors="coerce").astype("Int64"),
             "nsi_source": homes["source"].where(~from_park),
+            "weight_low": 1.0,
+            "weight_high": 1.0,
         }
     )
     return inventory[list(INVENTORY_COLUMNS)]
 
 
+def apply_weights(inventory: pd.DataFrame, weights: pd.DataFrame) -> pd.DataFrame:
+    """Set each home's weights from its county's row in county_weights()."""
+    inventory = inventory.copy()
+    by_county = weights.set_index("county_fips")
+    inventory["weight_low"] = inventory["county_fips"].map(by_county["weight_low"]).fillna(1.0)
+    inventory["weight_high"] = inventory["county_fips"].map(by_county["weight_high"]).fillna(1.0)
+    return inventory
+
+
+def county_weights(
+    home_counts: Dict[str, int],
+    fema_counts: Dict[str, int],
+    acs: Dict[str, tuple] = ACS_MOBILE_HOMES,
+) -> pd.DataFrame:
+    """Low and high weights for each county, set as in the module docstring.
+
+    A county is short when its homes fall below the ACS estimate less its margin.
+    Short counties get the ACS estimate as their high count and FEMA registrations
+    over the other counties' registration share as their low count, kept between
+    the homes found and the high count. Without FEMA counts the low count is the
+    homes found. Every other county gets weight 1.
+    """
+    rows = []
+    for fips, homes in home_counts.items():
+        estimate, margin = acs[fips]
+        rows.append({"county_fips": fips, "county": STUDY_COUNTIES[fips].name, "homes": homes,
+                     "acs_homes": estimate, "acs_margin": margin,
+                     "fema_registrations": fema_counts.get(fips),
+                     "short": homes < estimate - margin})
+    table = pd.DataFrame(rows)
+    reference = table[~table["short"] & table["fema_registrations"].notna()]
+    share = (reference["fema_registrations"].sum() / reference["homes"].sum()) if len(reference) else np.nan
+    table["registration_share"] = share
+
+    low = table["homes"].astype(float)
+    high = table["homes"].astype(float)
+    short = table["short"]
+    high[short] = table.loc[short, "acs_homes"]
+    from_fema = short & table["fema_registrations"].notna() & np.isfinite(share)
+    low[from_fema] = (table.loc[from_fema, "fema_registrations"].astype(float) / share)
+    low = low.clip(lower=table["homes"], upper=high)
+    table["homes_low"] = low.round().astype(int)
+    table["homes_high"] = high.round().astype(int)
+    found = table["homes"].where(table["homes"] > 0)
+    table["weight_low"] = (low / found).fillna(1.0)
+    table["weight_high"] = (high / found).fillna(1.0)
+    table["low_from"] = np.where(from_fema, "fema_registrations", "homes_found")
+    table["high_from"] = np.where(short, "acs", "homes_found")
+    return table
+
+
 def summarize(inventory: pd.DataFrame) -> pd.DataFrame:
-    """Home counts by county, Hazus class, and install era."""
+    """Home counts by county, Hazus class, and install era, found and weighted."""
     summary = (
         inventory.fillna({"hazus_class": "unknown", "install_era": "unknown"})
         .groupby(["county", "hazus_class", "install_era"], dropna=False)
-        .size()
-        .rename("homes")
+        .agg(homes=("home_id", "size"), homes_low=("weight_low", "sum"), homes_high=("weight_high", "sum"))
         .reset_index()
     )
+    summary[["homes_low", "homes_high"]] = summary[["homes_low", "homes_high"]].round(1)
     return summary.sort_values(["county", "hazus_class", "install_era"]).reset_index(drop=True)
 
 
@@ -380,6 +446,8 @@ def build(
     out_file: Path = INVENTORY_FILE,
     summary_file: Path = SUMMARY_FILE,
     replacement_value: float = MHS_SOUTH_AVERAGE_PRICE,
+    fema_dir: Path = fema.FEMA_DIR,
+    weights_file: Optional[Path] = None,
 ) -> pd.DataFrame:
     nsi_paths = [nsi_file(fips, nsi_dir) for fips in STUDY_COUNTIES if nsi_file(fips, nsi_dir).exists()]
     if not nsi_paths:
@@ -404,15 +472,43 @@ def build(
         _print_parks(located, extra)
     with step("Build inventory"):
         inventory = build_inventory(homes, parcels, replacement_value)
+        fema_counts = fema.read_counts(_county_names(), fema_dir)
+        if not fema_counts:
+            print(f"No FEMA registration files in {fema_dir}, so a short county's low count is the homes found.")
+        home_counts = {fips: int((inventory["county_fips"] == fips).sum()) for fips in STUDY_COUNTIES}
+        weights = county_weights(home_counts, fema_counts)
+        inventory = apply_weights(inventory, weights)
         summary = summarize(inventory)
+    weights_file = weights_file or summary_file.with_name(WEIGHTS_FILE.name)
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     inventory.to_parquet(out_file, index=False)
     inventory.to_csv(out_file.with_suffix(".csv"), index=False)
     summary.to_csv(summary_file, index=False)
+    weights.to_csv(weights_file, index=False)
     _print_report(inventory, parcels)
-    print(f"Wrote {out_file}, its .csv copy, and {summary_file}")
+    _print_weights(weights)
+    print(f"Wrote {out_file}, its .csv copy, {summary_file}, and {weights_file}")
     return inventory
+
+
+def _county_names() -> Dict[str, str]:
+    return {fips: county.name for fips, county in STUDY_COUNTIES.items()}
+
+
+def _print_weights(weights: pd.DataFrame) -> None:
+    short = weights[weights["short"]]
+    if short.empty:
+        print("\nEvery county is within the ACS margin, so every home has weight 1.")
+        return
+    share = weights["registration_share"].iloc[0]
+    if np.isfinite(share):
+        print(f"\nFEMA Michael registrations were {share:.0%} of the homes found in the counties that match the ACS.")
+    for row in short.itertuples():
+        low = f"{row.homes_low:,} (" + ("FEMA registrations" if row.low_from == "fema_registrations"
+                                       else "homes found") + ")"
+        print(f"  {row.county} is short: {row.homes:,} homes found, weighted to a low of {low} "
+              f"and a high of {row.homes_high:,} (ACS). Weights {row.weight_low:.2f} and {row.weight_high:.2f}.")
 
 
 def _print_parks(located: pd.DataFrame, extra: pd.DataFrame) -> None:
@@ -450,8 +546,9 @@ def _print_report(inventory: pd.DataFrame, parcels: pd.DataFrame) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    download = commands.add_parser("download", help="Download NSI structures for the study counties")
+    download = commands.add_parser("download", help="Download NSI structures and FEMA registrations")
     download.add_argument("--nsi-dir", type=Path, default=NSI_DIR)
+    download.add_argument("--fema-dir", type=Path, default=fema.FEMA_DIR)
     build_parser = commands.add_parser("build", help="Build the inventory from the NSI and NAL files")
     build_parser.add_argument("--nsi-dir", type=Path, default=NSI_DIR)
     build_parser.add_argument("--nal-dir", type=Path, default=NAL_DIR)
@@ -459,14 +556,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     build_parser.add_argument("--out", type=Path, default=INVENTORY_FILE)
     build_parser.add_argument("--summary", type=Path, default=SUMMARY_FILE)
     build_parser.add_argument("--replacement-value", type=float, default=MHS_SOUTH_AVERAGE_PRICE)
+    build_parser.add_argument("--fema-dir", type=Path, default=fema.FEMA_DIR)
     args = parser.parse_args(argv)
 
     if args.command == "download":
         download_nsi(nsi_dir=args.nsi_dir)
+        fema.download(_county_names(), args.fema_dir)
         print(f"Now put the NAL files for Bay (13), Calhoun (17), and Jackson (42) in {NAL_DIR}")
     else:
         build(args.nsi_dir, args.nal_dir, args.parks_dir, args.out, args.summary,
-              args.replacement_value)
+              args.replacement_value, args.fema_dir)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ Inputs and outputs for `python -m cadence_mh.inventory`. Only this README is com
 | --- | --- | --- |
 | `raw/nsi/` | `nsi_12005.geojson`, `nsi_12013.geojson`, `nsi_12063.geojson` | The `download` step pulls them from the USACE National Structure Inventory API. If the API is down, the same county files are on the NSI downloads page. |
 | `raw/parks/` | The Department of Health's "Mobile Home/RV Park Listing" (`.xls`), and the Census geocoder's results for its addresses (a `.csv` with "geocode" in its name) | Florida Department of Health, [Mobile Home and RV Parks](https://www.floridahealth.gov/licensing-regulations/regulated-facilities/mobile-home-rv-parks). Geocode the addresses at the Census Bureau's [batch geocoder](https://geocoding.geo.census.gov/geocoder/geographies/addressbatch?form) (Public_AR_Current, Current_Current). |
+| `raw/openfema_michael_{bay,calhoun,jackson}_mh.json` | FEMA's Hurricane Michael (disaster 4399) registrations by households in mobile homes (residence type M), one file per county | The `download` step pulls them from OpenFEMA's [Individuals and Households Program Valid Registrations v2](https://www.fema.gov/openfema-data-page/individuals-and-households-program-valid-registrations-v2), filtered by county FIPS code. |
 | `raw/nal/` | The NAL parcel roll for each county, as the `.zip` or `.csv` | Florida Department of Revenue data portal, Property Tax Oversight, NAL files. County numbers: Bay 13, Calhoun 17, Jackson 42. |
 
 ## Outputs
@@ -15,7 +16,8 @@ Inputs and outputs for `python -m cadence_mh.inventory`. Only this README is com
 | File | What |
 | --- | --- |
 | `manufactured_home_inventory.parquet` (and `.csv`) | One row per home: `home_id`, county, location, census block and block group, `year_built` and `year_built_source`, `hazus_class`, `wind_zone`, `install_era`, `replacement_value`, plus NSI's own value, median year built, and source |
-| `manufactured_home_summary.csv` | Home counts by county, Hazus class, and install era |
+| `manufactured_home_summary.csv` | Home counts by county, Hazus class, and install era, as found (`homes`) and weighted (`homes_low`, `homes_high`) |
+| `county_home_weights.csv` | For each county: homes found, the ACS count and margin, FEMA registrations, whether it's short, the registration share, the low and high counts and weights, and where each came from |
 
 ## Columns to know
 
@@ -25,4 +27,5 @@ Inputs and outputs for `python -m cadence_mh.inventory`. Only this README is com
 - `year_built_source`: `parcel_block_group` (from mobile home parcels in the same block group), `parcel_county` (the county's parcels, when the block group has none), `nsi_block_median` (NSI's median for all structures in the block), or `unknown`.
 - `hazus_class`: `MHPHUD` (before 1976), `MH76HUD` (1976 to 1994), or `MH94HUDII` (1995 on, Wind Zone II). Tie-down status is added in the anchoring step.
 - `install_era`: `before_1999`, `1999_to_2007`, or `2008_on`, from year built.
+- `weight_low`, `weight_high`: how many homes each home stands for in the low and high counts. 1 outside a county short of the ACS (now only Jackson, at about 1.21 and 1.42).
 - `replacement_value`: Census Manufactured Housing Survey average sales price for a new home in the South. Change it with `--replacement-value`.
