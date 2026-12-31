@@ -10,7 +10,7 @@ The decision-makers are homeowners first, then a county mitigation program. Hurr
 | --- | --- | --- |
 | 1 | Decision-maker and actions | Done |
 | 2 | Home inventory | Done (Jackson records request pending) |
-| 3 | Wind hazard at each home | Not started |
+| 3 | Wind hazard at each home | Built, needs a run |
 | 4 | Wind fragility | Not started |
 | 5 | Stocks and flows | Not started |
 | 6 | Enhancements and costs | Not started |
@@ -44,6 +44,20 @@ python -m cadence_mh.inventory build
 ```
 
 The build prints the homes in each county, where each year built came from, the share of homes in each Hazus class, and the weights for any county short of the ACS.
+
+## Wind hazard (step 3)
+
+Each home's 3-second peak gust in open terrain at the 10- to 500-year return periods, in mph. Hurricane winds come from the Florida Hazus state database (`huHazardMapWindSpeed`, by census tract), the same model the Hazus damage curves were built on. CONUS404 levels from checkpoint 2 cover other storms, and each home takes the higher of the two. The checkpoint 2 grid smooths out hurricane cores, so Mexico Beach's 100-year gust goes from about 54 mph (CONUS404) to about 97 mph (Hazus).
+
+The database also has the raw hurricane simulation (every simulated storm's gust at each tract over 300,000 years). Return levels counted from it run a few mph above the Hazus table, so they're kept as a high case.
+
+```shell
+# put FL.zip (Hazus 7.1 hurricane-only state database for Florida) in data/raw/hazus/
+python -m cadence_mh.wind extract
+python -m cadence_mh.wind build
+```
+
+`build` reads the database file directly (`src/cadence_mh/hazus_db.py`), so it doesn't need SQL Server or ArcGIS Pro. It expects the adopted CONUS404 file at `../full_grid/adopted/gev_return_periods.csv` (change it with `--conus404`).
 
 ## Layout
 
