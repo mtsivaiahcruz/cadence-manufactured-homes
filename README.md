@@ -10,8 +10,8 @@ The decision-makers are homeowners first, then a county mitigation program. Hurr
 | --- | --- | --- |
 | 1 | Decision-maker and actions | Done |
 | 2 | Home inventory | Done (Jackson records request pending) |
-| 3 | Wind hazard at each home | Built, needs a run |
-| 4 | Wind fragility | Not started |
+| 3 | Wind hazard at each home | Done |
+| 4 | Wind fragility | Built, needs a run |
 | 5 | Stocks and flows | Not started |
 | 6 | Enhancements and costs | Not started |
 | 7 | Value | Not started |
@@ -58,6 +58,20 @@ python -m cadence_mh.wind build
 ```
 
 `build` reads the database file directly (`src/cadence_mh/hazus_db.py`), so it doesn't need SQL Server or ArcGIS Pro. It expects the adopted CONUS404 file at `../full_grid/adopted/gev_return_periods.csv` (change it with `--conus404`).
+
+## Wind fragility (step 4)
+
+Each home's chance of slight, moderate, severe, and total damage, and its building and contents loss ratios, at its step 3 gusts, with and without tie-downs. The curves are the Hazus damage functions for manufactured homes (`huDamLossFun`), which ship in the Hazus program database inside FEMA's Hazus 7.0 installer. `hazus_installer.py` unpacks that database without running the installer, so this doesn't need ArcGIS Pro either. Curves depend on terrain, so each home's curve is interpolated between the Hazus terrain curves using its tract's roughness from the Florida state database.
+
+```shell
+# put setup.7.0.exe (Hazus 7.0 from FEMA's Hazus page) in data/raw/hazus/
+python -m cadence_mh.hazus_installer extract
+msiexec /a "<full path>\data\raw\hazus\app\Hazus Pro.msi" /qb TARGETDIR="<full path>\data\raw\hazus\app\files"
+python -m cadence_mh.hazus_installer database
+python -m cadence_mh.fragility build
+```
+
+`python -m cadence_mh.hazus_db <file.mdf> <table>` prints any table's columns and first rows.
 
 ## Layout
 

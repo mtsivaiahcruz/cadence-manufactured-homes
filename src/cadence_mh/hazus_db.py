@@ -30,6 +30,7 @@ SYSSCHOBJS = 34  # objects: id and name
 SYSCOLPARS = 41  # columns: object id, column id, type, length, precision, scale, name
 SYSROWSETS = 5  # rowsets: rowset id and the object and index it belongs to
 SYSALLOCUNITS = 7  # allocation units: id, type, and owning rowset
+SYSRSCOLS = 3  # rowset columns: where each column sits in a record (leaf offset and null bit)
 
 # SQL Server type ids (sys.types.system_type_id).
 TINYINT, SMALLINT, INT, BIGINT = 48, 52, 56, 127
@@ -37,6 +38,7 @@ REAL, FLOAT = 59, 62
 DECIMAL, NUMERIC = 106, 108
 BIT = 104
 VARCHAR, CHAR, NVARCHAR, NCHAR = 167, 175, 231, 239
+BINARY = 173
 VARIABLE_TYPES = {VARCHAR, NVARCHAR, 165, 34, 35, 99, 240, 241, 98}  # var-length or LOB/UDT
 INTEGER_FORMATS = {TINYINT: "<B", SMALLINT: "<h", INT: "<i", BIGINT: "<q", REAL: "<f", FLOAT: "<d"}
 
@@ -49,10 +51,34 @@ class Column:
     length: int
     precision: int
     scale: int
+    # Where the column sits in a record, from sysrscols: a byte offset for fixed-length
+    # columns, or -k for the k-th variable-length column, and its 1-based null bit.
+    # None means the order of the column ids is assumed.
+    leaf_offset: Optional[int] = None
+    null_bit: Optional[int] = None
+    # How the column is stored, from sysrscols: its type id and length. These differ
+    # from type_id and length when a column's type was changed without rewriting the
+    # rows (for example a bigint column altered to varchar).
+    stored_type: Optional[int] = None
+    stored_length: Optional[int] = None
 
     @property
     def variable(self) -> bool:
+        if self.leaf_offset is not None:
+            return self.leaf_offset < 0
         return self.type_id in VARIABLE_TYPES or self.length == -1
+
+    @property
+    def fixed_length(self) -> int:
+        """Bytes the column takes in the fixed part of a record."""
+        stored = self.stored_type if self.stored_type is not None else self.type_id
+        if stored in INTEGER_FORMATS:
+            return struct.calcsize(INTEGER_FORMATS[stored])
+        # For character and binary types, the stored length is in the type info. For
+        # others (like numeric) those bits hold precision and scale, so use the listed length.
+        if stored != self.type_id and stored in (CHAR, NCHAR, BINARY) and self.stored_length:
+            return self.stored_length
+        return self.length
 
 
 class HazusDatabase:
@@ -149,13 +175,50 @@ class HazusDatabase:
             columns[colid] = Column(colid, name, type_id, length, precision, scale)
         return [columns[key] for key in sorted(columns)]
 
-    def allocation_units(self, object_id: int) -> List[Tuple[int, int]]:
-        """(page object id, page index id) of the in-row data of a table's heap or clustered index."""
+    def rowsets(self, object_id: int) -> List[int]:
+        """Rowset ids of a table's heap or clustered index."""
         rowsets = []
         for record in self._system_records(SYSROWSETS):
             rowset_id, _, owner, index = struct.unpack_from("<qBii", self.data, record + 4)
             if owner == object_id and index in (0, 1):
                 rowsets.append(rowset_id)
+        return rowsets
+
+    def leaf_layout(self, rowset_id: int) -> Dict[int, Tuple[int, int, int, int]]:
+        """Column id -> (leaf offset, null bit, stored type, stored length) for one rowset,
+        from sysrscols.
+
+        The record layout of sysrscols: rsid bigint at 4, rscolid int at 12, hbcolid int
+        at 16, rcmodified bigint at 20, ti int at 28 (low byte the stored type id, next two
+        bytes its length for character and binary types), ..., offset int at 44 (its low 16
+        bits, signed, are the leaf offset), and nullbit int at 48 (its low 16 bits).
+        hbcolid matches the column id in syscolpars. Dropped columns keep their space in
+        records but have no column id, which is why this is needed.
+        """
+        layout = {}
+        for record in self._system_records(SYSRSCOLS):
+            if struct.unpack_from("<q", self.data, record + 4)[0] != rowset_id:
+                continue
+            colid = struct.unpack_from("<i", self.data, record + 16)[0]
+            offset = struct.unpack_from("<h", self.data, record + 44)[0]
+            null_bit = struct.unpack_from("<i", self.data, record + 48)[0] & 0xFFFF  # high half is a key ordinal
+            type_info = struct.unpack_from("<I", self.data, record + 28)[0]
+            layout[colid] = (offset, null_bit, type_info & 0xFF, (type_info >> 8) & 0xFFFF)
+        return layout
+
+    def table_columns(self, object_id: int) -> List[Column]:
+        """Columns with their record positions, when sysrscols has them for every column."""
+        columns = self.columns(object_id)
+        for rowset_id in self.rowsets(object_id):
+            layout = self.leaf_layout(rowset_id)
+            if layout and all(column.colid in layout for column in columns):
+                return [Column(c.colid, c.name, c.type_id, c.length, c.precision, c.scale,
+                               *layout[c.colid]) for c in columns]
+        return columns
+
+    def allocation_units(self, object_id: int) -> List[Tuple[int, int]]:
+        """(page object id, page index id) of the in-row data of a table's heap or clustered index."""
+        rowsets = self.rowsets(object_id)
         units = []
         for record in self._system_records(SYSALLOCUNITS):
             unit_id, unit_type, owner = struct.unpack_from("<qBq", self.data, record + 4)
@@ -175,7 +238,7 @@ class HazusDatabase:
         if not ids:
             raise KeyError(f"No table named {name} in {self.path}")
         for object_id in ids:
-            schema = self.columns(object_id)
+            schema = self.table_columns(object_id)
             rows = []
             for page_object, page_index in self.allocation_units(object_id):
                 for page in self.data_pages(page_object, page_index):
@@ -193,18 +256,35 @@ class HazusDatabase:
         position = record + 4
         variable_index = 0
         for ordinal, column in enumerate(schema):
-            is_null = ordinal < column_count and bool(null_bitmap[ordinal // 8] >> (ordinal % 8) & 1)
+            bit = column.null_bit - 1 if column.null_bit else ordinal
+            is_null = bit < column_count and bool(null_bitmap[bit // 8] >> (bit % 8) & 1)
             if column.variable:
-                raw = variable_values[variable_index] if variable_index < len(variable_values) else None
+                index = -column.leaf_offset - 1 if column.leaf_offset is not None else variable_index
+                raw = variable_values[index] if 0 <= index < len(variable_values) else None
                 variable_index += 1
                 row[column.name] = None if is_null or raw is None else decode_value(column, raw)
             else:
-                if column.type_id == BIT:
+                stored = column.stored_type if column.stored_type is not None else column.type_id
+                if stored == BIT:
                     raise NotImplementedError(f"bit column {column.name} isn't supported")
-                raw = bytes(self.data[position:position + column.length])
-                position += column.length
-                row[column.name] = None if is_null else decode_value(column, raw)
+                length = column.fixed_length
+                start = record + column.leaf_offset if column.leaf_offset is not None else position
+                raw = bytes(self.data[start:start + length])
+                position += length
+                row[column.name] = None if is_null else decode_stored(column, raw)
         return row
+
+
+def decode_stored(column: Column, raw: bytes) -> object:
+    """Decode a fixed-length value as stored, then convert it to the column's listed type
+    when they differ (a number stored in a column now listed as text comes back as text)."""
+    stored = column.stored_type if column.stored_type is not None else column.type_id
+    if stored == column.type_id:
+        return decode_value(column, raw)
+    value = decode_value(Column(column.colid, column.name, stored, len(raw), column.precision, column.scale), raw)
+    if column.type_id in (VARCHAR, CHAR, NVARCHAR, NCHAR) and not isinstance(value, str):
+        return str(value)
+    return value
 
 
 def decode_value(column: Column, raw: bytes) -> object:
@@ -225,3 +305,34 @@ def decode_numeric(raw: bytes, scale: int) -> float:
     unscaled integer, little-endian."""
     magnitude = int.from_bytes(raw[1:], "little") / 10 ** scale
     return magnitude if raw[0] == 1 else -magnitude
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """Print a table's columns and first rows, to see what's in a Hazus database:
+
+        python -m cadence_mh.hazus_db data/raw/hazus/FL.mdf huTerrain
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Show a table in a Hazus database file")
+    parser.add_argument("mdf", type=Path)
+    parser.add_argument("table")
+    parser.add_argument("--rows", type=int, default=5)
+    args = parser.parse_args(argv)
+    with HazusDatabase(args.mdf) as database:
+        ids = database.object_ids(args.table)
+        if not ids:
+            print(f"No table named {args.table}")
+            return
+        for object_id in ids:
+            columns = database.table_columns(object_id)
+            print(f"{args.table} (object {object_id}): " + ", ".join(
+                f"{c.name} [type {c.type_id}, {c.length} bytes, at {c.leaf_offset}]" for c in columns))
+        rows = database.read_table(args.table)
+        print(f"{len(rows):,} rows")
+        for row in rows[:args.rows]:
+            print({key: (f"<{len(value)} bytes>" if isinstance(value, bytes) else value) for key, value in row.items()})
+
+
+if __name__ == "__main__":
+    main()

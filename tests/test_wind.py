@@ -74,6 +74,40 @@ def test_zip_member_finds_a_file_in_any_folder(tmp_path):
             wind.zip_member(archive, "missing.bin")
 
 
+def test_decode_record_uses_leaf_offsets_past_a_dropped_column(tmp_path):
+    # OBJECTID (bigint), a dropped 8-byte column, SURFACEROUGHNESS (float), then Tract (varchar).
+    fixed = struct.pack("<q", 5) + struct.pack("<q", 12005000600) + struct.pack("<d", 0.35)
+    text = b"12005000600"
+    fixed_end = 4 + len(fixed)
+    record = (bytes([0x30, 0x00]) + struct.pack("<H", fixed_end) + fixed + struct.pack("<H", 4) + bytes([0])
+              + struct.pack("<H", 1) + struct.pack("<H", fixed_end + 7 + len(text)) + text)
+    schema = [
+        hazus_db.Column(1, "OBJECTID", hazus_db.BIGINT, 8, 19, 0, 4, 1),
+        hazus_db.Column(2, "Tract", hazus_db.VARCHAR, 11, 0, 0, -1, 2),
+        hazus_db.Column(3, "SURFACEROUGHNESS", hazus_db.FLOAT, 8, 53, 0, 20, 4),
+    ]
+    path = _database(tmp_path, [record])
+    with hazus_db.HazusDatabase(path) as database:
+        row = database.decode_record(next(database.records(0)), schema)
+    assert row == {"OBJECTID": 5, "Tract": "12005000600", "SURFACEROUGHNESS": 0.35}
+
+
+def test_decode_record_reads_a_number_stored_in_a_column_now_listed_as_text(tmp_path):
+    # Tract was a bigint, then altered to varchar(11) without rewriting the rows.
+    fixed = struct.pack("<q", 5) + struct.pack("<q", 12005000600) + struct.pack("<d", 0.35)
+    fixed_end = 4 + len(fixed)
+    record = bytes([0x10, 0x00]) + struct.pack("<H", fixed_end) + fixed + struct.pack("<H", 3) + bytes([0])
+    schema = [
+        hazus_db.Column(1, "OBJECTID", hazus_db.BIGINT, 8, 19, 0, 4, 1, hazus_db.BIGINT, 0),
+        hazus_db.Column(2, "Tract", hazus_db.VARCHAR, 11, 0, 0, 12, 2, hazus_db.BIGINT, 0),
+        hazus_db.Column(3, "SURFACEROUGHNESS", hazus_db.FLOAT, 8, 53, 0, 20, 3, hazus_db.FLOAT, 0),
+    ]
+    path = _database(tmp_path, [record])
+    with hazus_db.HazusDatabase(path) as database:
+        row = database.decode_record(next(database.records(0)), schema)
+    assert row == {"OBJECTID": 5, "Tract": "12005000600", "SURFACEROUGHNESS": 0.35}
+
+
 # Hurricane simulation
 
 
