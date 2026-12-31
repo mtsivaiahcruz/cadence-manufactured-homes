@@ -16,6 +16,7 @@ from __future__ import annotations
 import mmap
 import struct
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -37,6 +38,7 @@ TINYINT, SMALLINT, INT, BIGINT = 48, 52, 56, 127
 REAL, FLOAT = 59, 62
 DECIMAL, NUMERIC = 106, 108
 BIT = 104
+DATETIME = 61
 VARCHAR, CHAR, NVARCHAR, NCHAR = 167, 175, 231, 239
 BINARY = 173
 VARIABLE_TYPES = {VARCHAR, NVARCHAR, 165, 34, 35, 99, 240, 241, 98}  # var-length or LOB/UDT
@@ -61,6 +63,8 @@ class Column:
     # rows (for example a bigint column altered to varchar).
     stored_type: Optional[int] = None
     stored_length: Optional[int] = None
+    # For bit columns: which bit of the byte at leaf_offset holds the value.
+    bit_position: Optional[int] = None
 
     @property
     def variable(self) -> bool:
@@ -74,6 +78,8 @@ class Column:
         stored = self.stored_type if self.stored_type is not None else self.type_id
         if stored in INTEGER_FORMATS:
             return struct.calcsize(INTEGER_FORMATS[stored])
+        if stored == BIT:
+            return 1
         # For character and binary types, the stored length is in the type info. For
         # others (like numeric) those bits hold precision and scale, so use the listed length.
         if stored != self.type_id and stored in (CHAR, NCHAR, BINARY) and self.stored_length:
@@ -184,14 +190,15 @@ class HazusDatabase:
                 rowsets.append(rowset_id)
         return rowsets
 
-    def leaf_layout(self, rowset_id: int) -> Dict[int, Tuple[int, int, int, int]]:
+    def leaf_layout(self, rowset_id: int) -> Dict[int, Tuple[int, int, int, int, int]]:
         """Column id -> (leaf offset, null bit, stored type, stored length) for one rowset,
         from sysrscols.
 
         The record layout of sysrscols: rsid bigint at 4, rscolid int at 12, hbcolid int
         at 16, rcmodified bigint at 20, ti int at 28 (low byte the stored type id, next two
         bytes its length for character and binary types), ..., offset int at 44 (its low 16
-        bits, signed, are the leaf offset), and nullbit int at 48 (its low 16 bits).
+        bits, signed, are the leaf offset), nullbit int at 48 (its low 16 bits), and
+        bitpos smallint at 52 (for bit columns, the bit within the byte at the offset).
         hbcolid matches the column id in syscolpars. Dropped columns keep their space in
         records but have no column id, which is why this is needed.
         """
@@ -203,7 +210,8 @@ class HazusDatabase:
             offset = struct.unpack_from("<h", self.data, record + 44)[0]
             null_bit = struct.unpack_from("<i", self.data, record + 48)[0] & 0xFFFF  # high half is a key ordinal
             type_info = struct.unpack_from("<I", self.data, record + 28)[0]
-            layout[colid] = (offset, null_bit, type_info & 0xFF, (type_info >> 8) & 0xFFFF)
+            bit_position = struct.unpack_from("<h", self.data, record + 52)[0]
+            layout[colid] = (offset, null_bit, type_info & 0xFF, (type_info >> 8) & 0xFFFF, bit_position)
         return layout
 
     def table_columns(self, object_id: int) -> List[Column]:
@@ -215,6 +223,21 @@ class HazusDatabase:
                 return [Column(c.colid, c.name, c.type_id, c.length, c.precision, c.scale,
                                *layout[c.colid]) for c in columns]
         return columns
+
+    def table_names(self) -> List[str]:
+        """Names of the objects that hold rows (tables), from sysschobjs and sysrowsets."""
+        with_rows = set()
+        for record in self._system_records(SYSROWSETS):
+            _, _, owner, index = struct.unpack_from("<qBii", self.data, record + 4)
+            if index in (0, 1):
+                with_rows.add(owner)
+        names = set()
+        for record in self._system_records(SYSSCHOBJS):
+            if struct.unpack_from("<i", self.data, record + 4)[0] in with_rows:
+                values, _, _ = self.variable_columns(record)
+                if values:
+                    names.add(values[0].decode("utf-16-le", "replace"))
+        return sorted(names)
 
     def allocation_units(self, object_id: int) -> List[Tuple[int, int]]:
         """(page object id, page index id) of the in-row data of a table's heap or clustered index."""
@@ -266,7 +289,11 @@ class HazusDatabase:
             else:
                 stored = column.stored_type if column.stored_type is not None else column.type_id
                 if stored == BIT:
-                    raise NotImplementedError(f"bit column {column.name} isn't supported")
+                    if column.leaf_offset is None or column.bit_position is None:
+                        raise NotImplementedError(f"bit column {column.name} needs its record position")
+                    byte = self.data[record + column.leaf_offset]
+                    row[column.name] = None if is_null else bool(byte >> column.bit_position & 1)
+                    continue
                 length = column.fixed_length
                 start = record + column.leaf_offset if column.leaf_offset is not None else position
                 raw = bytes(self.data[start:start + length])
@@ -297,6 +324,10 @@ def decode_value(column: Column, raw: bytes) -> object:
         return raw.decode("utf-16-le").rstrip()
     if column.type_id in (VARCHAR, CHAR):
         return raw.decode("latin-1").rstrip()
+    if column.type_id == DATETIME:
+        ticks, days = struct.unpack("<iI", raw)  # 1/300 s since midnight, days since 1900-01-01
+        moment = datetime(1900, 1, 1) + timedelta(days=days, seconds=ticks / 300)
+        return moment.isoformat(sep=" ", timespec="seconds")
     return raw
 
 
@@ -311,15 +342,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     """Print a table's columns and first rows, to see what's in a Hazus database:
 
         python -m cadence_mh.hazus_db data/raw/hazus/FL.mdf huTerrain
+        python -m cadence_mh.hazus_db data/raw/hazus/FL.mdf --list hu
     """
     import argparse
 
     parser = argparse.ArgumentParser(description="Show a table in a Hazus database file")
     parser.add_argument("mdf", type=Path)
-    parser.add_argument("table")
+    parser.add_argument("table", nargs="?")
     parser.add_argument("--rows", type=int, default=5)
+    parser.add_argument("--list", metavar="PREFIX", nargs="?", const="",
+                        help="List the tables (whose names start with PREFIX, any case) instead")
     args = parser.parse_args(argv)
     with HazusDatabase(args.mdf) as database:
+        if args.list is not None or not args.table:
+            prefix = (args.list or "").lower()
+            names = [name for name in database.table_names() if name.lower().startswith(prefix)]
+            print(f"{len(names)} tables" + (f" starting with {args.list}" if prefix else "") + ":")
+            print("\n".join(names))
+            return
         ids = database.object_ids(args.table)
         if not ids:
             print(f"No table named {args.table}")

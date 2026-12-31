@@ -182,3 +182,20 @@ def test_home_hazard_takes_the_higher_source_at_each_period():
     assert homes.loc["inland", "gust_25"] == 45.0 and homes.loc["inland", "gust_source_25"] == "conus404"
     assert homes.loc["inland", "gust_high_25"] == 45.0
     assert homes.loc["coast", "conus404_km"] == pytest.approx(0, abs=1e-6)
+
+
+def test_decode_record_reads_bit_and_datetime_columns(tmp_path):
+    # A datetime (2024-11-16 12:00:00) at offset 4, then a byte holding two bit columns.
+    days = (__import__("datetime").date(2024, 11, 16) - __import__("datetime").date(1900, 1, 1)).days
+    fixed = struct.pack("<iI", 12 * 3600 * 300, days) + bytes([0b10])
+    fixed_end = 4 + len(fixed)
+    record = bytes([0x10, 0x00]) + struct.pack("<H", fixed_end) + fixed + struct.pack("<H", 3) + bytes([0])
+    schema = [
+        hazus_db.Column(1, "SchemeCreated", hazus_db.DATETIME, 8, 23, 3, 4, 1, hazus_db.DATETIME, 0, 0),
+        hazus_db.Column(2, "Updateable", hazus_db.BIT, 1, 1, 0, 12, 2, hazus_db.BIT, 0, 0),
+        hazus_db.Column(3, "Other", hazus_db.BIT, 1, 1, 0, 12, 3, hazus_db.BIT, 0, 1),
+    ]
+    path = _database(tmp_path, [record])
+    with hazus_db.HazusDatabase(path) as database:
+        row = database.decode_record(next(database.records(0)), schema)
+    assert row == {"SchemeCreated": "2024-11-16 12:00:00", "Updateable": False, "Other": True}
